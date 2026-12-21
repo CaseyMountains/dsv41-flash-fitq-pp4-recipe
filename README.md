@@ -93,7 +93,7 @@ Evaluated against `deepseek-ai/DeepSeek-V4.1-Flash-1017` (`11,269` scored assist
 
 ## vLLM Engine & What's in `patches/`
 
-This recipe runs on top of a **FITQ 1.0-enabled [Morrowmake/vllm-cmp170hx](https://github.com/Morrowmake/vllm-cmp170hx)** build (base container `ghcr.io/morrowmake/vllm-cmp170hx` with the `vllm-sm80` plugin and `csrc/fitq` CUDA extension).
+This recipe runs on top of the public **[Morrowmake/vllm-cmp170hx](https://github.com/Morrowmake/vllm-cmp170hx)** Docker Hub image **`morrowmake/vllm-cmp170hx:fitq`** (`sha256:b828def0ca6250056d66211e085b31998c7ce758d19df9cf60b3b7e4c988364b`, containing the `vllm-sm80` plugin and `csrc/fitq` CUDA extension). Every runtime patch is bind-mounted cleanly from `patches/` (or baked in via the included `Dockerfile`), so anyone can reproduce this setup from scratch without a private image.
 
 ### 1. Custom 8-Row `kT3` MoE CUDA Kernel (`patches/0001-fitq-moe-smallm-n128-t3-kernel.patch`)
 - **Problem**: Stock `csrc/fitq/moe_fused.cu` only has a register-resident fused small-M kernel for `kT4` (`4.0 bpw`), leaving 100% of DeepSeek-V4.1-Flash's `30,720` `kT3` (`3.0 bpw`) experts on the slower two-step `stage_i32` HBM path.
@@ -152,23 +152,51 @@ docker run --rm --entrypoint python3 \
   -v /path/to/out:/out \
   -v "$(pwd)/scripts/build_fitq_ext.py:/build_fitq_ext.py:ro" \
   -e HOME=/tmp -e TORCH_EXTENSIONS_DIR=/build \
-  <your-vllm-fitq-image> \
+  morrowmake/vllm-cmp170hx:fitq \
   /build_fitq_ext.py --src /src/fitq --build-dir /build --out /out --arch-list "8.0;12.0" --max-jobs 4
+```
+
+Or build the all-in-one image using the included `Dockerfile`:
+```bash
+docker build -t dsv41-flash-fitq:latest .
 ```
 
 Then pass `FITQ_EXT_SO=/path/to/out/_fitq_C.abi3.so` to `./run.sh`.
 
 ---
 
-## Quickstart
+## Quickstart (100% Public & Reproducible)
 
+### Option A: `DeepSeek-V4.1-Flash-1214` (`TP=4 + EP + DSpark K=5`, 256K context)
+1. Download the FITQ 3.0bpw quant ([AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw](https://huggingface.co/AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw)):
+   ```bash
+   hf download AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw --local-dir /models/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw
+   ```
+2. Download only the 5 stock DSpark/Engram shards (~10 GB) from [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214):
+   ```bash
+   hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
+     --include "config.json" "chat_template.jinja" "tokenizer*" "model.safetensors.index.json" \
+     --include "model-00002-of-00048.safetensors" "model-00043-of-00048.safetensors" \
+     --include "model-00044-of-00048.safetensors" "model-00045-of-00048.safetensors" \
+     --include "model-00046-of-00048.safetensors" \
+     --local-dir /models/DeepSeek-V4.1-Flash-1214-engram
+   ```
+3. Launch using the public `morrowmake/vllm-cmp170hx:fitq` image:
+   ```bash
+   MODEL_DIR="/models/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw" \
+   ENGRAM_DIR="/models/DeepSeek-V4.1-Flash-1214-engram" \
+   PORT=8000 \
+   ./run-tp4-1214.sh
+   ```
+
+### Option B: `DeepSeek-V4.1-Flash-1017` (`PP=4` Zero-Allreduce, best Gen2 ×4 prefill & multi-user)
 1. Download the FITQ 1.0 checkpoint from Hugging Face:
    ```bash
    hf download mountains11/DeepSeek-V4.1-Flash-1017-FITQ-3.05bpw --local-dir /models/DeepSeek-V4.1-Flash-1017-FITQ
    ```
 2. Launch `PP=4` on 4× 64 GiB GPUs:
    ```bash
-   IMAGE="<your-vllm-fitq-image>" \
+   IMAGE="morrowmake/vllm-cmp170hx:fitq" \
    MODEL_DIR="/models/DeepSeek-V4.1-Flash-1017-FITQ" \
    FITQ_EXT_SO="/path/to/_fitq_C.abi3.so" \
    PORT=8000 \
@@ -189,7 +217,10 @@ If your cards have the **×16 capacitor mod** (or NVLink), you can use the exact
 
 ## Credits & Upstream Recognition
 
+Huge thanks to the upstream authors whose work this repo builds directly on:
+
 - **Original Base Models**: [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) & [deepseek-ai/DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) (MIT)
-- **Original 4× CMP 170HX `TP=4` Recipe & `1214` FITQ 3.0bpw Quant**: [adrienbrault/deepseek-v4.1-flash-4x-cmp170hx](https://github.com/adrienbrault/deepseek-v4.1-flash-4x-cmp170hx) & [AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw](https://huggingface.co/AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw)
-- **FITQ 1.0 Format & vLLM CMP 170HX Engine**: [Morrowmake/fitq](https://github.com/Morrowmake/fitq) & [Morrowmake/vllm-cmp170hx](https://github.com/Morrowmake/vllm-cmp170hx)
-- **Recipe & Patches**: MIT License (see `LICENSE`)
+- **`1214` FITQ 3.0bpw Quantization & Original 4× CMP 170HX `TP=4` Recipe**: [AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw](https://huggingface.co/AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw) & [adrienbrault/deepseek-v4.1-flash-4x-cmp170hx](https://github.com/adrienbrault/deepseek-v4.1-flash-4x-cmp170hx)
+- **`1017` FITQ 3.05bpw Quantization**: [mountains11/DeepSeek-V4.1-Flash-1017-FITQ-3.05bpw](https://huggingface.co/mountains11/DeepSeek-V4.1-Flash-1017-FITQ-3.05bpw)
+- **FITQ 1.0 Quantizer & vLLM CMP 170HX Engine (`morrowmake/vllm-cmp170hx:fitq`)**: [Morrowmake/fitq](https://github.com/Morrowmake/fitq) & [Morrowmake/vllm-cmp170hx](https://github.com/Morrowmake/vllm-cmp170hx)
+- **This Recipe & Patches**: MIT License (see `LICENSE`)
