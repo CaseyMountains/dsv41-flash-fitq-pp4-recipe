@@ -19,7 +19,7 @@ RUN cp /opt/dsv41-patches/dspark_utils_fitq.py /opt/vllm-src/vllm/v1/worker/gpu/
 # (if csrc/fitq is present in the base image; otherwise bind-mount your built _fitq_C.abi3.so at runtime)
 RUN if [ -d /opt/vllm-src/csrc/fitq ]; then \
       cd /opt/vllm-src && \
-      git apply /opt/dsv41-patches/0001-fitq-moe-smallm-n128-t3-kernel.patch && \
+      patch -p1 < /opt/dsv41-patches/0001-fitq-moe-smallm-n128-t3-kernel.patch && \
       python3 /opt/dsv41-patches/build_fitq_ext.py \
         --src /opt/vllm-src/csrc/fitq \
         --build-dir /tmp/fitq_build \
