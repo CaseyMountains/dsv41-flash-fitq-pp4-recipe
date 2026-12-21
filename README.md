@@ -1,4 +1,4 @@
-# DeepSeek-V4.1-Flash-1017 — FITQ 1.0 Recipe & 8-Row `kT3` Kernel (4× 64 GiB CMP 170HX)
+# DeepSeek-V4.1-Flash (`1017` & `1214`) — FITQ 1.0 `PP=4` / `TP=4` Recipes & 8-Row `kT3` Kernel (4× 64 GiB CMP 170HX)
 
 <p align="center">
   <img src="assets/dsv41_fitq_pp4_card.png" alt="DeepSeek-V4.1-Flash-1017 FITQ 1.0 PP=4 Benchmark & Architecture Card" width="100%"/>
@@ -92,7 +92,38 @@ This recipe runs on top of a **FITQ 1.0-enabled [Morrowmake/vllm-cmp170hx](https
 - **`pp_hop_fast.py`** (`VLLM_PP_HOP_QUANT=int8`): Persistent 2-slot send/recv ring buffers + fused Triton `g=128` INT8 activation hop compression over PCIe Gen2 ×4.
 - **`sm80_attn_fused_pp.py` & `sm80_attn_pipeline_pp.py`**: Unlocks 64-head / 32-head fused `sm_80` decode attention & attention pipelining under `TP=1, PP=4` (lifting hardcoded `TP=4` 16-head assumptions).
 - **`dsv41_model_pp4.py` & `dsv41_attention_pp4.py`**: Enables `PP=4` and `PP=5+` Layer-8 / Layer-20 KV+IndexK mirror routing (including intermediate-stage mirror relay for `PP >= 5`).
-- **`dspark_utils_fitq.py`**: Clean DSpark `k=7` speculative drafter integration with FITQ models under `PP > 1`.
+- **`dspark_utils_fitq.py`**: Clean DSpark `k=5`/`k=7` speculative drafter integration with FITQ models under `PP > 1` and `TP=4`.
+- **`dsv4_vision_offload.py` & `dsv41_vl_model_offload.py`** (`OFFLOAD_VISION=1`): Offloads the ViT vision encoder from GPU VRAM to free extra KV cache headroom on 64 GiB cards.
+- **`dspark_depth_policy_1214_k5.json`**: Adaptive speculative depth policy for `DeepSeek-V4.1-Flash-1214` (`K=5`).
+
+---
+
+## `DeepSeek-V4.1-Flash-1214` (`TP=4 + EP + DSpark K=5`) — Measured Specs & Launcher (`run-tp4-1214.sh`)
+
+Built on top of **[AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw](https://huggingface.co/AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw)** and **[adrienbrault/deepseek-v4.1-flash-4x-cmp170hx](https://github.com/adrienbrault/deepseek-v4.1-flash-4x-cmp170hx)**, `run-tp4-1214.sh` adds:
+- **`MAX_BATCHED_TOKENS=2048`** (`+24.4%` faster 12K uncached prefill vs `1024`, zero decode regression)
+- **`VLLM_FITQ_HYBRID_BF16=1`** (BF16 dense attention trunk) + **`OFFLOAD_VISION=1`** (vision encoder offload)
+- **`CAPTURE_1_7=1`** (adds CUDAGraph sizes `1` and `7` so adaptive-k never falls back to eager)
+- **Zero-swap cgroup v2 lock** (`--memory=135g --memory-swap=135g` → `memory.swap.max=0`, `VmSwap=0 kB`)
+
+Measured live on **4× NVIDIA CMP 170HX @ `180 W`** (PCIe Gen2 ×4, `262,144` max context, `BF16` KV cache):
+
+| Metric (`run-tp4-1214.sh`) | Measured Value | Details |
+| --- | ---: | --- |
+| **Weights loaded** | `55.21 GiB` / card | `~220.8 GiB` total across 4× 64 GiB cards |
+| **KV cache capacity** | **`714,229` tokens** | `2.60 GiB`/card (`2.72×` full `262,144` context) |
+| **1-req decode (short)** | **`103.7 tok/s`** | `50 → 256` tok · `93.5 tok/s` e2e · TTFT `0.268 s` |
+| **4-req concurrent decode** | **`155.1 – 159.5 tok/s` agg.** | `~45.5 tok/s` avg/req (`4 × 256` tok) |
+| **6.4K uncached prefill** | **`1,223.7 tok/s`** | `6,360` prompt tok · TTFT `5.197 s` |
+| **11.9K uncached prefill** | **`1,343.8 tok/s`** | `11,869` prompt tok · TTFT `8.832 s` |
+| **Speculative acceptance** | **`~2.77 tok/step`** | DSpark `K=5` adaptive-k |
+
+```bash
+MODEL_DIR="/models/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw" \
+ENGRAM_DIR="/models/DeepSeek-V4.1-Flash-1214-engram" \
+PORT=8000 \
+./run-tp4-1214.sh
+```
 
 ---
 
@@ -142,8 +173,9 @@ If your cards have the **×16 capacitor mod** (or NVLink), you can use the exact
 
 ---
 
-## Credits & License
+## Credits & Upstream Recognition
 
-- **Base model**: [deepseek-ai/DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) (MIT)
-- **FITQ 1.0 format & vLLM CMP 170HX stack**: [Morrowmake/fitq](https://github.com/Morrowmake/fitq) & [Morrowmake/vllm-cmp170hx](https://github.com/Morrowmake/vllm-cmp170hx)
-- **Recipe & patches**: MIT License (see `LICENSE`)
+- **Original Base Models**: [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) & [deepseek-ai/DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) (MIT)
+- **Original 4× CMP 170HX `TP=4` Recipe & `1214` FITQ 3.0bpw Quant**: [adrienbrault/deepseek-v4.1-flash-4x-cmp170hx](https://github.com/adrienbrault/deepseek-v4.1-flash-4x-cmp170hx) & [AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw](https://huggingface.co/AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw)
+- **FITQ 1.0 Format & vLLM CMP 170HX Engine**: [Morrowmake/fitq](https://github.com/Morrowmake/fitq) & [Morrowmake/vllm-cmp170hx](https://github.com/Morrowmake/vllm-cmp170hx)
+- **Recipe & Patches**: MIT License (see `LICENSE`)

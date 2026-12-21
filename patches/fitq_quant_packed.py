@@ -519,6 +519,7 @@ class FitqLinearMethod(LinearMethodBase):
         ]
         self._all_exact = not self._has_quantized
         self._hybrid_bf16 = False
+        self._hybrid_fp8 = False
 
         # KDA decode_v2 / RecoverSSM directly reads self.f_b_proj.weight & self.g_b_proj.weight.
         prefix = getattr(layer, "prefix", "")
@@ -527,8 +528,16 @@ class FitqLinearMethod(LinearMethodBase):
 
         # Opt-in FITQ-Hybrid BF16 for always-read dense trunk linears (eliminates
         # Hadamard + int8 quant + trellis LUT dequant overhead on dense projections).
+        # With VLLM_FITQ_HYBRID_BF16_SM80_ONLY=1, only sm_80 (CMP 170HX) promotes
+        # dense projections to BF16 while sm_120 (RTX PRO 6000) stays quantized to
+        # use the 1,000+ GB/s 32-lane cp.async.16 t4 GEMV kernel (2.5x faster than BF16).
+        _hybrid_on = os.getenv("VLLM_FITQ_HYBRID_BF16", "0").strip().lower() in ("1", "true", "yes")
+        if _hybrid_on and os.getenv("VLLM_FITQ_HYBRID_BF16_SM80_ONLY", "0").strip().lower() in ("1", "true", "yes"):
+            _seg_dev = segments[0].qweight.device if segments and segments[0].qweight is not None else None
+            if _seg_dev is not None and _seg_dev.type == "cuda":
+                _hybrid_on = torch.cuda.get_device_capability(_seg_dev) == (8, 0)
         if (
-            os.getenv("VLLM_FITQ_HYBRID_BF16", "0").strip().lower() in ("1", "true", "yes")
+            _hybrid_on
             and self._has_quantized
             and self.head_columns is None
             and "lm_head" not in prefix
@@ -538,7 +547,33 @@ class FitqLinearMethod(LinearMethodBase):
             tot_out = sum(s.shard_out + s.pad_out for s in segments)
             if 0 < tot_out <= max_out:
                 w_bf16 = self.dequantize_weight(layer, out_dtype=torch.bfloat16).contiguous()
-                layer._hybrid_bf16_w = nn.Parameter(w_bf16, requires_grad=False)
+                fp8_min_elems = int(os.getenv("VLLM_FITQ_HYBRID_FP8_MIN_ELEMS", "0"))
+                use_fp8 = (
+                    fp8_min_elems > 0
+                    and w_bf16.is_cuda
+                    and w_bf16.numel() >= fp8_min_elems
+                    and torch.cuda.get_device_capability(w_bf16.device) >= (8, 9)
+                )
+                if use_fp8:
+                    w_scale = (
+                        w_bf16.abs().amax(dim=1, keepdim=True).float().clamp(min=1e-12)
+                        / 448.0
+                    )
+                    w_fp8 = (
+                        (w_bf16.float() / w_scale)
+                        .clamp(-448.0, 448.0)
+                        .to(torch.float8_e4m3fn)
+                        .contiguous()
+                    )
+                    layer._hybrid_fp8_w = nn.Parameter(w_fp8, requires_grad=False)
+                    layer._hybrid_fp8_scale = nn.Parameter(
+                        w_scale.t().contiguous(), requires_grad=False
+                    )
+                    del w_bf16
+                    self._hybrid_fp8 = True
+                else:
+                    layer._hybrid_bf16_w = nn.Parameter(w_bf16, requires_grad=False)
+                    self._hybrid_bf16 = True
                 for seg in segments:
                     seg.qweight = None
                     seg.s_row = None
@@ -549,17 +584,27 @@ class FitqLinearMethod(LinearMethodBase):
                 self._has_quantized = False
                 self._all_exact = True
                 self._input_groups = []
-                self._hybrid_bf16 = True
 
-        # Pre-warm persistent scratch when WorkspaceManager is active before graph capture.
-        if self._has_quantized and not torch.cuda.is_current_stream_capturing():
-            from vllm.v1.worker.workspace import is_workspace_manager_initialized
+        # Pre-warm persistent scratch when WorkspaceManager is active before graph capture
+        # (also needed on PP0 when VLLM_FITQ_HYBRID_BF16=1 + VLLM_PP_DRAFT_TAIL_STAGE=0 copies
+        # the quantized lm_head to PP0 after workspace lock).
+        if not torch.cuda.is_current_stream_capturing():
+            from vllm.v1.worker.workspace import (
+                current_workspace_manager,
+                is_workspace_manager_initialized,
+            )
 
             if is_workspace_manager_initialized():
-                dev = segments[0].qweight.device if segments[0].qweight is not None else next(
-                    layer.parameters()
-                ).device
-                fitq_ops.get_linear_scratch(dev, fitq_ops.LINEAR_SCRATCH_WORDS)
+                ws_mgr = current_workspace_manager()
+                if not getattr(ws_mgr, "_locked", False) and (
+                    self._has_quantized or int(os.getenv("VLLM_PP_DRAFT_TAIL_STAGE", "-1")) >= 0
+                ):
+                    dev = (
+                        segments[0].qweight.device
+                        if segments[0].qweight is not None
+                        else next(layer.parameters()).device
+                    )
+                    fitq_ops.get_linear_scratch(dev, fitq_ops.LINEAR_SCRATCH_WORDS)
 
     def _materialize_bf16_weight(self, layer: nn.Module) -> None:
         w = self.dequantize_weight(layer, out_dtype=torch.bfloat16)
@@ -569,6 +614,10 @@ class FitqLinearMethod(LinearMethodBase):
         self, layer: nn.Module, out_dtype: torch.dtype = torch.float32
     ) -> torch.Tensor:
         """Dequantize all segments to dense ``[sum_out, in]`` in ``out_dtype``."""
+        if getattr(self, "_hybrid_fp8", False):
+            return (
+                layer._hybrid_fp8_w.to(torch.float32) * layer._hybrid_fp8_scale.t()
+            ).to(out_dtype)
         if getattr(self, "_hybrid_bf16", False):
             return layer._hybrid_bf16_w.to(out_dtype)
         parts = []
@@ -599,6 +648,19 @@ class FitqLinearMethod(LinearMethodBase):
         segments: nn.ModuleList = layer.fitq_segments
         M, K = x_2d.shape
         device = x_2d.device
+
+        if getattr(self, "_hybrid_fp8", False):
+            from vllm import _custom_ops as ops
+
+            x_bf16 = x_2d if x_2d.dtype == self.out_dtype else x_2d.to(self.out_dtype)
+            xq, sq = ops.scaled_fp8_quant(x_bf16, use_per_token_if_dynamic=True)
+            return torch._scaled_mm(
+                xq,
+                layer._hybrid_fp8_w.t(),
+                scale_a=sq,
+                scale_b=layer._hybrid_fp8_scale,
+                out_dtype=self.out_dtype,
+            )
 
         if getattr(self, "_hybrid_bf16", False):
             return F.linear(
@@ -888,6 +950,7 @@ class FitqGroupedLinearMethod(LinearMethodBase):
             persistent=False,
         )
         self._hybrid_bf16 = False
+        self._hybrid_fp8 = False
         if os.getenv("VLLM_FITQ_HYBRID_BF16", "0").strip().lower() in ("1", "true", "yes"):
             w_list = []
             for seg in layer.fitq_segments:
