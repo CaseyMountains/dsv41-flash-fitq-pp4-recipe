@@ -1,7 +1,7 @@
 # DeepSeek-V4.1-Flash-1214 — FITQ 1.0 `PP=4` & `TP=4` Recipes + 8-Row `kT3` Kernel (4× 64 GiB CMP 170HX)
 
 <p align="center">
-  <img src="assets/dsv41_fitq_pp4_card.png" alt="DeepSeek-V4.1-Flash-1214 FITQ 1.0 PP=4 & TP=4 Benchmark & Architecture Card" width="100%"/>
+  <img src="assets/dsv41_1214_fitq_pp4_card.png" alt="DeepSeek-V4.1-Flash-1214 FITQ 1.0 PP=4 & TP=4 Benchmark & Architecture Card" width="100%"/>
 </p>
 
 A production serving recipe, runtime patch set, turnkey `Dockerfile`, and custom 8-row `kT3` MoE CUDA kernel for running **[AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw](https://huggingface.co/AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw)** (base: **[deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)**) on **4× 64 GiB NVIDIA CMP 170HX** GPUs — supporting **both** stock **PCIe Gen2 ×4 (`PP=4`, `run-pp4-1214.sh`)** and **`TP=4 + EP` (`run-tp4-1214.sh`)**, with 262K BF16 KV cache, tool calling, reasoning, and DSpark speculative decoding.
