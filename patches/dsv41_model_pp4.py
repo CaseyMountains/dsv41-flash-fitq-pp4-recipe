@@ -770,6 +770,11 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         # ranks to belong to one NVLink domain. Collective: run before layers.
         self.run_gemm_rs = maybe_init_gemm_rs(vllm_config, self.use_sequence_parallel)
 
+        self._side_streams = [
+            s
+            for s in [*(aux_stream_list or []), mhc_stream, engram_prefetch_stream]
+            if s is not None
+        ]
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers,
             lambda prefix: DeepseekV4DecoderLayer(
@@ -1124,6 +1129,33 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         if _pp_dbg:
             logger.info("[PP-TRACE] rank=%d finished layers+collapse!", get_pp_group().rank_in_group)
             self._pp_traced = True
+        if torch.cuda.is_current_stream_capturing():
+            _cur = torch.cuda.current_stream()
+            _cands = list(getattr(self, "_side_streams", ()))
+            try:
+                from vllm.utils.torch_utils import aux_stream as _get_aux_stream
+
+                _as = _get_aux_stream()
+                if _as is not None:
+                    _cands.append(_as)
+            except Exception:
+                pass
+            _eb = getattr(self, "engram_batch", None)
+            if _eb is not None and getattr(_eb, "_prefetch_stream", None) is not None:
+                _cands.append(_eb._prefetch_stream)
+            try:
+                from vllm.models.deepseek_v41.nvidia import sm80_engram_prefetch as _ep
+
+                _cands.extend(_ep._STREAMS.values())
+            except Exception:
+                pass
+            for _s in _cands:
+                if _s is None or _s == _cur:
+                    continue
+                with torch.cuda.stream(_s):
+                    _s_cap = torch.cuda.is_current_stream_capturing()
+                if _s_cap:
+                    _cur.wait_stream(_s)
         if not get_pp_group().is_last_rank:
             hidden_states = self._post_collapse_steer(hidden_states)
             _N = hidden_states.shape[0]

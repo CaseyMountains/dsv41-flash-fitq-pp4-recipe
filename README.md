@@ -1,12 +1,12 @@
-# DeepSeek-V4.1-Flash (`1017` & `1214`) — FITQ 1.0 `PP=4` / `TP=4` Recipes & 8-Row `kT3` Kernel (4× 64 GiB CMP 170HX)
+# DeepSeek-V4.1-Flash-1214 — FITQ 1.0 `PP=4` & `TP=4` Recipes + 8-Row `kT3` Kernel (4× 64 GiB CMP 170HX)
 
 <p align="center">
-  <img src="assets/dsv41_fitq_pp4_card.png" alt="DeepSeek-V4.1-Flash-1017 FITQ 1.0 PP=4 Benchmark & Architecture Card" width="100%"/>
+  <img src="assets/dsv41_fitq_pp4_card.png" alt="DeepSeek-V4.1-Flash-1214 FITQ 1.0 PP=4 & TP=4 Benchmark & Architecture Card" width="100%"/>
 </p>
 
-A production serving recipe, runtime patch set, and custom 8-row `kT3` MoE CUDA kernel for running **[DeepSeek-V4.1-Flash-1017-FITQ-3.05bpw](https://huggingface.co/mountains11/DeepSeek-V4.1-Flash-1017-FITQ-3.05bpw)** on **4× 64 GiB NVIDIA CMP 170HX** GPUs — supporting **both** stock **PCIe Gen2 ×4 (`PP=4`)** and capacitor-modded **PCIe ×16 / high-bandwidth (`TP=4`)** setups, with native vision, tool calling, reasoning, and DSpark (`k=7`) speculative decoding.
+A production serving recipe, runtime patch set, turnkey `Dockerfile`, and custom 8-row `kT3` MoE CUDA kernel for running **[AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw](https://huggingface.co/AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw)** (base: **[deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)**) on **4× 64 GiB NVIDIA CMP 170HX** GPUs — supporting **both** stock **PCIe Gen2 ×4 (`PP=4`, `run-pp4-1214.sh`)** and **`TP=4 + EP` (`run-tp4-1214.sh`)**, with 262K BF16 KV cache, tool calling, reasoning, and DSpark speculative decoding.
 
-> **Test scope:** All measured numbers below were benchmarked on **stock PCIe Gen2 ×4** cards using **`PP=4` (`9,11,11,9`)** (the fastest topology when PCIe bandwidth is limited to Gen2 ×4). The **`kT3` MoE CUDA kernel** and **Hybrid BF16 dense trunk** apply equally to **`TP=4`** on PCIe ×16-modded 170HXs or NVLink A100s — estimated `TP=4` numbers for high-bandwidth rigs are included below.
+> **Compatible Checkpoints:** Primary target is **`DeepSeek-V4.1-Flash-1214`** ([AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw](https://huggingface.co/AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw)). The same `PP=4` stack and `kT3` kernel also work with earlier same-architecture `DeepSeek-V4.1-Flash` FITQ 1.0 quants such as **`1017`** ([mountains11/DeepSeek-V4.1-Flash-1017-FITQ-3.05bpw](https://huggingface.co/mountains11/DeepSeek-V4.1-Flash-1017-FITQ-3.05bpw), `run.sh`) and **`1031`** FITQ checkpoints.
 
 ---
 
@@ -112,27 +112,28 @@ This recipe runs on top of the public **[Morrowmake/vllm-cmp170hx](https://githu
 
 ---
 
-## `DeepSeek-V4.1-Flash-1214` (`TP=4 + EP + DSpark K=5`) — Measured Specs & Launcher (`run-tp4-1214.sh`)
+## `DeepSeek-V4.1-Flash-1214` — Measured `PP=4` vs `TP=4` (4× CMP 170HX @ 180 W, Gen2 ×4)
 
-Built on top of **[AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw](https://huggingface.co/AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw)** and **[adrienbrault/deepseek-v4.1-flash-4x-cmp170hx](https://github.com/adrienbrault/deepseek-v4.1-flash-4x-cmp170hx)**, `run-tp4-1214.sh` adds:
-- **`MAX_BATCHED_TOKENS=2048`** (`+24.4%` faster 12K uncached prefill vs `1024`, zero decode regression)
-- **`VLLM_FITQ_HYBRID_BF16=1`** (BF16 dense attention trunk) + **`OFFLOAD_VISION=1`** (vision encoder offload)
-- **`CAPTURE_1_7=1`** (adds CUDAGraph sizes `1` and `7` so adaptive-k never falls back to eager)
-- **Zero-swap cgroup v2 lock** (`--memory=135g --memory-swap=135g` → `memory.swap.max=0`, `VmSwap=0 kB`)
+Built on top of **[AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw](https://huggingface.co/AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw)** (`0.0134` mean KL, `96.57%` Top-1, `+0.16%` PPL) and **[adrienbrault/deepseek-v4.1-flash-4x-cmp170hx](https://github.com/adrienbrault/deepseek-v4.1-flash-4x-cmp170hx)**, measured apples-to-apples at `MAX_BATCHED_TOKENS=2048`, `262,144` max context, `BF16` KV cache, and `0 B` swap:
 
-Measured live on **4× NVIDIA CMP 170HX @ `180 W`** (PCIe Gen2 ×4, `262,144` max context, `BF16` KV cache):
-
-| Metric (`run-tp4-1214.sh`) | Measured Value | Details |
-| --- | ---: | --- |
-| **Weights loaded** | `55.21 GiB` / card | `~220.8 GiB` total across 4× 64 GiB cards |
-| **KV cache capacity** | **`714,229` tokens** | `2.60 GiB`/card (`2.72×` full `262,144` context) |
-| **1-req decode (short)** | **`103.7 tok/s`** | `50 → 256` tok · `93.5 tok/s` e2e · TTFT `0.268 s` |
-| **4-req concurrent decode** | **`155.1 – 159.5 tok/s` agg.** | `~45.5 tok/s` avg/req (`4 × 256` tok) |
-| **6.4K uncached prefill** | **`1,223.7 tok/s`** | `6,360` prompt tok · TTFT `5.197 s` |
-| **11.9K uncached prefill** | **`1,343.8 tok/s`** | `11,869` prompt tok · TTFT `8.832 s` |
-| **Speculative acceptance** | **`~2.77 tok/step`** | DSpark `K=5` adaptive-k |
+| Metric (`DeepSeek-V4.1-Flash-1214`) | `TP=4 + EP` (`run-tp4-1214.sh`) | **`PP=4` (`run-pp4-1214.sh`)** | Difference |
+| --- | ---: | ---: | --- |
+| **34K Uncached Prefill** | — *(~1.3K est.)* | **`3,754.9 tok/s`** (`9.09 s` TTFT) | **~2.8× faster** |
+| **11.9K Uncached Prefill** | `1,343.8 tok/s` (`8.83 s`) | **`2,377.8 tok/s`** (`4.99 s`) | **+77% faster** |
+| **4-req Concurrent Decode** | `155.1 tok/s` (`45.4/req`) | **`227.5 tok/s`** (**`77.4/req`**) | **+47% agg / +70% per-req** |
+| **1-req Short Decode (`50 → 256`)** | **`103.7 tok/s`** (`0.268 s` TTFT) | **`93.5 tok/s`** (`0.187 s` TTFT) | Faster TTFT on `PP=4` |
+| **KV Cache Capacity (`BF16`)** | `714,229` tok (`2.72× 256K`) | `419,564` tok (`1.60× 256K`) | Both support full `262,144` |
+| **Cold Boot Time** | `436 s` | **`341 s`** | **-95 s** |
 
 ```bash
+# Option 1 (Recommended on stock PCIe Gen2 x4): PP=4 zero-allreduce
+MODEL_DIR="/models/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw" \
+ENGRAM_DIR="/models/DeepSeek-V4.1-Flash-1214-engram" \
+FITQ_EXT_SO="/path/to/_fitq_C.abi3.so" \
+PORT=8000 \
+./run-pp4-1214.sh
+
+# Option 2 (Best single-stream latency / 714K KV): TP=4 + EP
 MODEL_DIR="/models/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw" \
 ENGRAM_DIR="/models/DeepSeek-V4.1-Flash-1214-engram" \
 PORT=8000 \
@@ -167,7 +168,7 @@ Then pass `FITQ_EXT_SO=/path/to/out/_fitq_C.abi3.so` to `./run.sh`.
 
 ## Quickstart (100% Public & Reproducible)
 
-### Option A: `DeepSeek-V4.1-Flash-1214` (`TP=4 + EP + DSpark K=5`, 256K context)
+### Option A: `DeepSeek-V4.1-Flash-1214` (`PP=4` recommended on Gen2 ×4, or `TP=4 + EP`)
 1. Download the FITQ 3.0bpw quant ([AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw](https://huggingface.co/AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw)):
    ```bash
    hf download AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw --local-dir /models/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw
@@ -183,6 +184,13 @@ Then pass `FITQ_EXT_SO=/path/to/out/_fitq_C.abi3.so` to `./run.sh`.
    ```
 3. Launch using the public `morrowmake/vllm-cmp170hx:fitq` image:
    ```bash
+   # PP=4 (recommended on stock PCIe Gen2 x4 — 3,755 tok/s 34K prefill, 227.5 tok/s 4-user):
+   MODEL_DIR="/models/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw" \
+   ENGRAM_DIR="/models/DeepSeek-V4.1-Flash-1214-engram" \
+   PORT=8000 \
+   ./run-pp4-1214.sh
+
+   # Or TP=4 + EP (103.7 tok/s 1-req decode, 714K KV):
    MODEL_DIR="/models/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw" \
    ENGRAM_DIR="/models/DeepSeek-V4.1-Flash-1214-engram" \
    PORT=8000 \
