@@ -10,6 +10,20 @@ A production serving recipe, runtime patch set, and custom 8-row `kT3` MoE CUDA 
 
 ---
 
+## What We Changed Over Upstream (vLLM, Kernel & Runtime Upgrades)
+
+On top of upstream `Morrowmake/vllm-cmp170hx:fitq` and `adrienbrault/deepseek-v4.1-flash-4x-cmp170hx`, this repo adds the following performance and stability upgrades:
+
+1. **Custom 8-Row `kT3` MoE CUDA Kernel (`patches/0001-fitq-moe-smallm-n128-t3-kernel.patch`)** — adds a register-resident fused small-`M` decode kernel for 3.0bpw (`kT3`) MoE experts (eliminating the slow `stage_i32` HBM round-trip): **`2.21×–3.07×` faster** at `M=1..16`, 100% bit-exact (`max_diff = 0.000000`).
+2. **Zero-Allreduce `PP=4` Pipeline-Parallel vLLM Stack (`patches/dsv41_*_pp4.py`, `patches/sm80_attn_*_pp.py`, `patches/pp_hop_fast.py`)** — replaces `TP=4`'s 80+ per-token PCIe Gen2 ×4 all-reduces with balanced `9,11,11,9` stages, Layer-8/20 KV+IndexK mirror routing, unlocked 64/32-head fused `sm_80` decode attention under `TP=1`, persistent 2-slot send/recv ring buffers, and **fused Triton `g=128` dynamic INT8 activation hop compression** (`~1.97×` fewer PCIe bytes, `~3 µs`).
+3. **Hybrid BF16 Dense Attention Trunk (`patches/fitq_quant_packed.py`, `VLLM_FITQ_HYBRID_BF16=1`)** — promotes the small `~4.7B` always-read dense attention trunk to native cuBLASLt BF16 at load time for faster prefill & decode with zero quality loss.
+4. **Vision Encoder VRAM Offload (`patches/dsv4_vision_offload.py`, `patches/dsv41_vl_model_offload.py`)** — offloads the ViT vision encoder from GPU VRAM when unused to preserve 256K BF16 KV cache headroom on 64 GiB cards.
+5. **DSpark + FITQ Speculative Decoding & Depth Policy (`patches/dspark_utils_fitq.py`, `patches/dspark_depth_policy_1214_k5.json`)** — clean `K=5`/`K=7` DSpark integration across both `PP=4` and `TP=4` FITQ builds.
+6. **vLLM CUDAGraph & Prefill Scheduler Fixes (`CAPTURE_1_7=1`, `MAX_BATCHED_TOKENS=2048`)** — adds missing CUDAGraph capture sizes `1` and `7` (preventing silent eager fallback when adaptive-k drops to `1`), and bumps chunked prefill to `2048` (`+24.4%` faster 12K uncached prefill with zero decode penalty).
+7. **Zero-Swap Cgroup v2 Container Lock (`--memory=135g --memory-swap=135g`)** — enforces `memory.swap.max=0` (`VmSwap=0 kB` on all workers) to prevent silent Linux host paging from degrading decode speed on long-running containers.
+
+---
+
 ## Topology Comparison: `PP=4` (Measured on Gen2 ×4) vs. `TP=4` (Estimated on ×16 Mod)
 
 Stock CMP 170HX cards are limited to **PCIe Gen2 ×4** (`~1–1.5 GB/s` effective), where `TP=4`'s 80+ per-token all-reduces become bus-bound. On Gen2 ×4, **`PP=4` (`9,11,11,9`)** eliminates TP all-reduces and compresses the 3 inter-stage hops to **INT8 (`g=128`)** (`1.62×` fewer PCIe bytes, `43.5 dB` SQNR).
