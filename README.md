@@ -121,8 +121,8 @@ Built on top of **[AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw](https://hu
 | **34K Uncached Prefill** | — *(~1.3K est.)* | **`3,754.9 tok/s`** (`9.09 s` TTFT) | **~2.8× faster** |
 | **11.9K Uncached Prefill** | `1,343.8 tok/s` (`8.83 s`) | **`2,377.8 tok/s`** (`4.99 s`) | **+77% faster** |
 | **4-req Concurrent Decode** | `155.1 tok/s` (`45.4/req`) | **`227.5 tok/s`** (**`77.4/req`**) | **+47% agg / +70% per-req** |
-| **1-req Short Decode (`50 → 256`)** | **`103.7 tok/s`** (`0.268 s` TTFT) | **`93.5 tok/s`** (`0.187 s` TTFT) | Faster TTFT on `PP=4` |
-| **KV Cache Capacity (`BF16`)** | `714,229` tok (`2.72× 256K`) | `419,564` tok (`1.60× 256K`) | Both support full `262,144` |
+| **1-req Short Decode (`50 → 256`)** | **`103.7 tok/s`** (`0.268 s` TTFT) | **`95.6 tok/s`** (`0.199 s` TTFT) | Faster TTFT on `PP=4` (`K=5`) |
+| **KV Cache Capacity (`BF16`)** | `714,229` tok (`2.72× 256K`) | **`1,026,761` tok** (`3.92× 256K`) | `GPU_UTIL=0.97`, `1024` chunk (`419K` at `0.95`/`2048`) |
 | **Cold Boot Time** | `436 s` | **`341 s`** | **-95 s** |
 
 ```bash
