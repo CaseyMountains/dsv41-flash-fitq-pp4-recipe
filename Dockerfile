@@ -13,9 +13,13 @@ RUN cp /opt/dsv41-patches/dspark_utils_fitq.py /opt/vllm-src/vllm/v1/worker/gpu/
     cp /opt/dsv41-patches/fitq_quant_packed.py /opt/vllm-src/vllm/sm80/kernels/fitq/quant.py && \
     cp /opt/dsv41-patches/dspark_depth_policy_1214_k5.json /opt/vllm-src/vllm/models/deepseek_v41/nvidia/dspark_depth_policy_1214_k5.json && \
     cp /opt/dsv41-patches/dsv4_vision_offload.py /opt/vllm-src/vllm/models/deepseek_v4/common/vision.py && \
-    cp /opt/dsv41-patches/dsv41_vl_model_offload.py /opt/vllm-src/vllm/models/deepseek_v41/nvidia/vl_model.py
+    cp /opt/dsv41-patches/dsv41_vl_model_offload.py /opt/vllm-src/vllm/models/deepseek_v41/nvidia/vl_model.py && \
+    cp /opt/dsv41-patches/dsv41_model_state_pp4.py /opt/vllm-src/vllm/v1/worker/gpu/model_state.py && \
+    cp /opt/dsv41-patches/sm80_model_pp4.py /opt/vllm-src/vllm/models/deepseek_v41/nvidia/sm80_model.py && \
+    cp /opt/dsv41-patches/sm80_attn_core_pp.py /opt/vllm-src/vllm/models/deepseek_v41/nvidia/ops/sm80_attn_core.py && \
+    cp /opt/dsv41-patches/sm80_attn_pipeline_pp.py /opt/vllm-src/vllm/models/deepseek_v41/nvidia/ops/sm80_attn_pipeline.py
 
-# Patch csrc/fitq/moe_fused.cu with the 8-row kT3 small-M MoE kernel and rebuild _fitq_C.abi3.so
+# Patch csrc/fitq/moe_fused.cu with the 8-row kT3 small-M MoE kernel + prefill/combine upgrades and rebuild _fitq_C.abi3.so
 # (if csrc/fitq is present in the base image; otherwise bind-mount your built _fitq_C.abi3.so at runtime)
 RUN if [ -d /opt/vllm-src/csrc/fitq ]; then \
       cd /opt/vllm-src && \

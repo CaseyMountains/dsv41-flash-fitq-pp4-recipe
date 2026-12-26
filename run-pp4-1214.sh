@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # DeepSeek-V4.1-Flash-1214 FITQ 3.0bpw on 4x NVIDIA CMP 170HX (PP=4, TP=1 + DSpark K=5)
-# Zero TP all-reduces over PCIe Gen2 x4! Uses Layer-8 + Layer-20 KV+IndexK mirrors,
+# Zero TP all-reduces over PCIe Gen2 x4! Uses slim Layer-8/20 KV+IndexK mirrors,
+# cross-stage PP2->PP3 SWA bounded replay (L20-39), direct sparse candidate scoring (L24/28/32/36),
 # persistent packed ring-buffer hops, fused Triton g=128 dynamic INT8 hop compression,
-# and optional 8-row kT3 MoE CUDA kernel (_fitq_C.abi3.so).
+# probabilistic DSpark K=5, and optional 8-row kT3 + prefill/combine MoE CUDA kernel (_fitq_C.abi3.so).
 # Clean stock-weights launcher.
 set -euo pipefail
 
@@ -21,18 +22,29 @@ PORT="${PORT:-1239}"
 HOST="${HOST:-0.0.0.0}"
 SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-dsv41-flash}"
 MAX_LEN="${MAX_LEN:-262144}"
-GPU_UTIL="${GPU_UTIL:-0.97}"
-# 1024 gives 1,026,761 KV tokens (3.92x 256K, zero preemptions under heavy multi-session load).
-# Set MAX_BATCHED_TOKENS=2048 for peak cold prefill (~3,755 tok/s @ 34K, ~700K KV at GPU_UTIL=0.97).
-MAX_BATCHED_TOKENS="${MAX_BATCHED_TOKENS:-1024}"
-PREFILL_CHUNK_WITH_DECODES="${PREFILL_CHUNK_WITH_DECODES:-512}"
+GPU_UTIL="${GPU_UTIL:-0.96}"
+# 1536 gives ~807K BF16 KV tokens (3.08x 256K) with ~3.9-4.3K tok/s uncached prefill up to 142K+.
+# Set MAX_BATCHED_TOKENS=1024 for ~1.02M KV tokens (3.92x 256K).
+MAX_BATCHED_TOKENS="${MAX_BATCHED_TOKENS:-1536}"
+PREFILL_CHUNK_WITH_DECODES="${PREFILL_CHUNK_WITH_DECODES:-1536}"
 NUM_SPEC="${NUM_SPEC:-5}"
+DRAFT_SAMPLE_METHOD="${DRAFT_SAMPLE_METHOD:-probabilistic}"
 HYBRID_BF16="${HYBRID_BF16:-1}"
-ENGRAM_ROW_CACHE_GIB="${ENGRAM_ROW_CACHE_GIB:-14}"
-DSPARK_DEPTH_HINT="${DSPARK_DEPTH_HINT:-full=5,5,5,4;base=4,4,3,3}"
+ENGRAM_ROW_CACHE_GIB="${ENGRAM_ROW_CACHE_GIB:-32}"
+ENGRAM_DIRECT_READ="${ENGRAM_DIRECT_READ:-0}"
+ENGRAM_PRELOAD="${ENGRAM_PRELOAD:-0}"
+# Keep DSPARK_DEPTH_HINT empty for full K=5 under PP=4 (also saves ~270 MiB of K=1..4 graphs on PP3).
+# Set e.g. DSPARK_DEPTH_HINT="full=5,5,5,4;base=4,4,3,3" to re-enable adaptive K truncation.
+DSPARK_DEPTH_HINT="${DSPARK_DEPTH_HINT:-}"
 OFFLOAD_VISION="${OFFLOAD_VISION:-1}"
 MEM_LIMIT="${MEM_LIMIT:-135g}"
 CAPTURE='[1,2,3,4,5,6,7,8,9,10,12,14,15,16,18,20,21,24,25,28,30,32,35,36,40,42,48]'
+
+if [[ -n "$DSPARK_DEPTH_HINT" ]]; then
+  SPEC_CONFIG="{\"method\":\"dspark\",\"model\":\"/models/dsv41-engram\",\"num_speculative_tokens\":${NUM_SPEC},\"draft_sample_method\":\"${DRAFT_SAMPLE_METHOD}\",\"adaptive_k\":{\"by_load\":[${NUM_SPEC},${NUM_SPEC},${NUM_SPEC},${NUM_SPEC},${NUM_SPEC},${NUM_SPEC},${NUM_SPEC},${NUM_SPEC},1,2,3,4,${NUM_SPEC}],\"draft_by_load\":true},\"enable_adaptive_verification\":false}"
+else
+  SPEC_CONFIG="{\"method\":\"dspark\",\"model\":\"/models/dsv41-engram\",\"num_speculative_tokens\":${NUM_SPEC},\"draft_sample_method\":\"${DRAFT_SAMPLE_METHOD}\",\"enable_adaptive_verification\":false}"
+fi
 
 EXTRA_DOCKER_ARGS=()
 if [[ -n "$FITQ_EXT_SO" && -f "$FITQ_EXT_SO" ]]; then
@@ -63,9 +75,12 @@ exec docker run -d --name "$CONTAINER_NAME" \
   -v "${CACHE_DIR}:/root/.cache" \
   -v "${PATCH_DIR}/dsv41_attention_pp4.py:/opt/vllm-src/vllm/models/deepseek_v41/attention.py:ro" \
   -v "${PATCH_DIR}/dsv41_model_pp4.py:/opt/vllm-src/vllm/models/deepseek_v41/nvidia/model.py:ro" \
+  -v "${PATCH_DIR}/dsv41_model_state_pp4.py:/opt/vllm-src/vllm/v1/worker/gpu/model_state.py:ro" \
+  -v "${PATCH_DIR}/sm80_model_pp4.py:/opt/vllm-src/vllm/models/deepseek_v41/nvidia/sm80_model.py:ro" \
   -v "${PATCH_DIR}/dspark_utils_fitq.py:/opt/vllm-src/vllm/v1/worker/gpu/spec_decode/dspark/utils.py:ro" \
   -v "${PATCH_DIR}/fitq_quant_packed.py:/opt/vllm-src/vllm/sm80/kernels/fitq/quant.py:ro" \
   -v "${PATCH_DIR}/pp_hop_fast.py:/opt/vllm-src/vllm/sm80/worker/pp_hop.py:ro" \
+  -v "${PATCH_DIR}/sm80_attn_core_pp.py:/opt/vllm-src/vllm/models/deepseek_v41/nvidia/ops/sm80_attn_core.py:ro" \
   -v "${PATCH_DIR}/sm80_attn_fused_pp.py:/opt/vllm-src/vllm/models/deepseek_v41/nvidia/ops/sm80_attn_fused.py:ro" \
   -v "${PATCH_DIR}/sm80_attn_pipeline_pp.py:/opt/vllm-src/vllm/models/deepseek_v41/nvidia/ops/sm80_attn_pipeline.py:ro" \
   "${EXTRA_DOCKER_ARGS[@]}" \
@@ -76,7 +91,8 @@ exec docker run -d --name "$CONTAINER_NAME" \
   -e VLLM_FITQ_HYBRID_BF16="${HYBRID_BF16}" \
   -e VLLM_CUDAGRAPH_ESTIMATE_SPLIT=1 \
   -e VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0 \
-  -e VLLM_PP_LAYER_PARTITION="${VLLM_PP_LAYER_PARTITION:-9,11,11,9}" \
+  -e VLLM_PP_LAYER_PARTITION="${VLLM_PP_LAYER_PARTITION:-10,10,11,9}" \
+  -e VLLM_PP_DECODER_REPLAY="${VLLM_PP_DECODER_REPLAY:-1}" \
   -e VLLM_PP_PACKED_HOP="${VLLM_PP_PACKED_HOP:-1}" \
   -e VLLM_PP_HOP_NO_METADATA="${VLLM_PP_HOP_NO_METADATA:-1}" \
   -e VLLM_PP_SPLIT_DRAFT_EVENT="${VLLM_PP_SPLIT_DRAFT_EVENT:-1}" \
@@ -99,6 +115,8 @@ exec docker run -d --name "$CONTAINER_NAME" \
   -e VLLM_DSPARK_PER_K_WIDTH=1 \
   -e VLLM_ENGRAM_PLACEMENT=ssd \
   -e VLLM_ENGRAM_ROW_CACHE_GIB="${ENGRAM_ROW_CACHE_GIB}" \
+  -e VLLM_ENGRAM_DIRECT_READ="${ENGRAM_DIRECT_READ}" \
+  -e VLLM_ENGRAM_PRELOAD="${ENGRAM_PRELOAD}" \
   -e VLLM_FAIR_PREFILL_SHORT_BYPASS=1 \
   -e VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=128 \
   -e VLLM_USE_BREAKABLE_CUDAGRAPH=1 \
@@ -126,4 +144,4 @@ exec docker run -d --name "$CONTAINER_NAME" \
   --tool-call-parser deepseek_v41 \
   --exclude-tools-when-tool-choice-none \
   --compilation-config "{\"cudagraph_mode\":\"FULL_DECODE_ONLY\",\"cudagraph_capture_sizes\":${CAPTURE}}" \
-  --speculative-config "{\"method\":\"dspark\",\"model\":\"/models/dsv41-engram\",\"num_speculative_tokens\":${NUM_SPEC},\"adaptive_k\":{\"by_load\":[${NUM_SPEC},${NUM_SPEC},${NUM_SPEC},${NUM_SPEC},${NUM_SPEC},${NUM_SPEC},${NUM_SPEC},${NUM_SPEC},1,2,3,4,${NUM_SPEC}],\"draft_by_load\":true},\"enable_adaptive_verification\":false}"
+  --speculative-config "${SPEC_CONFIG}"

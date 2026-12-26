@@ -810,44 +810,54 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 if successor.engram is None:
                     layer.ffn.defer_finalize()
 
-        # Decoder-side SWA bounded replay: in eager prefill steps the layers past
-        # the last KV source run on each request's trailing window only
-        # (decoder_replay_layers.py).
+        # Decoder-side SWA bounded replay (including cross-stage PP2 -> PP3):
+        # in eager prefill steps the layers at/past the last KV source run on
+        # each request's trailing window only (decoder_replay_layers.py).
         self.decoder_replay_layers: DecoderReplayLayers | None = None
         self.decoder_replay_start = self.end_layer
         cut = max(config.kv_source_layer_ids)
+        replay_entry = max(cut, self.start_layer)
         if (
-            cut < self.end_layer - 1
+            cut < self.end_layer
+            and replay_entry < self.end_layer
             and self._decoder_replay_supported(vllm_config, cut)
-            and self.layers[cut].attn.swa_cache_layer.bounded_replay
+            and self.layers[replay_entry].attn.swa_cache_layer.bounded_replay
         ):
-            assert self.layers[cut].attn.compress_ratio <= 1
-            # The last KV source writes every row's KV, then replays.
-            self.decoder_replay_start = cut
-            # The attention metadata keys the replay layers read.
+            owns_cut = self.start_layer <= cut < self.end_layer
+            if owns_cut:
+                assert self.layers[cut].attn.compress_ratio <= 1
+            self.decoder_replay_start = replay_entry
             metadata_prefixes = set()
-            for layer in islice(self.layers, cut, self.end_layer):
+            for layer in islice(self.layers, replay_entry, self.end_layer):
                 attn = typing.cast(DeepseekV4DecoderLayer, layer).attn
                 metadata_prefixes.add(attn.swa_cache_layer.prefix)
                 if attn.compressed_cache_prefix is not None:
                     metadata_prefixes.add(attn.compressed_cache_prefix)
                 if attn.indexer is not None:
                     metadata_prefixes.add(attn.indexer.k_cache.prefix)
+            write_fn = (
+                self.layers[cut].write_kv
+                if owns_cut
+                else (lambda *_a, **_kw: None)
+            )
+            first_swa_prefix = (
+                self.layers[cut].attn.swa_cache_layer.prefix if owns_cut else ""
+            )
             self.decoder_replay_layers = DecoderReplayLayers(
                 config.sliding_window,
                 self._run_replay_layers,
-                self.layers[cut].write_kv,
+                write_fn,
                 metadata_prefixes,
-                self.layers[cut].attn.swa_cache_layer.prefix,
+                first_swa_prefix,
             )
             logger.info_once(
-                "Decoder SWA bounded replay: in eager prefill steps, layer %d "
-                "writes its KV for every token, and the rest of it and layers "
-                "%d-%d run on each request's last %d tokens only.",
-                cut,
-                cut + 1,
+                "Decoder SWA bounded replay (PP rank %d): in eager prefill steps, "
+                "layers %d-%d run on each request's last %d tokens only (owns_cut=%s).",
+                get_pp_group().rank_in_group,
+                replay_entry,
                 self.end_layer - 1,
                 config.sliding_window,
+                owns_cut,
             )
 
         # The n-gram hash needs a slot-keyed rolling store of compressed ids
@@ -895,57 +905,69 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
 
+    def _pp_hop_flags(self, boundary_layer: int) -> tuple[bool, bool, bool]:
+        """Return (need_kv_mirror, need_cand_mirror, need_topk_mirror) across PP boundary."""
+        kv_srcs = tuple(getattr(self.config, "kv_source_layer_ids", (2, 8, 14, 20)))
+        idx_srcs = tuple(
+            getattr(self.config, "index_source_layer_ids", (2, 8, 14, 20, 24, 28, 32, 36))
+        )
+        cand_src = int(getattr(self.config, "candidate_source_layer_id", 20))
+        need_kv = (boundary_layer not in kv_srcs) and any(s < boundary_layer for s in kv_srcs)
+        need_cand = boundary_layer > cand_src
+        need_topk = (boundary_layer not in idx_srcs) and any(s < boundary_layer for s in idx_srcs)
+        return need_kv, need_cand, need_topk
+
     def make_empty_intermediate_tensors(
         self,
         batch_size: int,
         dtype: torch.dtype,
         device: torch.device,
     ) -> IntermediateTensors:
-        # PP intermediate tensors carry the multi-stream hidden_states
-        # of shape (num_tokens, hc_mult, hidden_size) — V4 expands the
-        # token embedding to hc_mult streams before the first decoder
-        # layer and keeps that shape until the final hc collapse — plus the
-        # (num_tokens, hc_mult) pre-mix the next rank's first layer needs
-        # for its attention collapse.
-        return IntermediateTensors(
-            {
-                "hidden_states": torch.zeros(
-                    (batch_size, self.hc_mult, self.config.hidden_size),
-                    dtype=dtype,
-                    device=device,
-                ),
-                "pre_mix": torch.zeros(
-                    (batch_size, self.hc_mult),
-                    dtype=torch.float32,
-                    device=device,
-                ),
-                "input_ids": torch.zeros(
-                    (batch_size,),
-                    dtype=torch.int32,
-                    device=device,
-                ),
-                "l20_kv": torch.zeros(
-                    (batch_size, int(getattr(self.config, "head_dim", 512))),
-                    dtype=torch.bfloat16,
-                    device=device,
-                ),
-                "l20_idxk": torch.zeros(
-                    (batch_size, int(getattr(self.config, "index_head_dim", 128))),
-                    dtype=torch.bfloat16,
-                    device=device,
-                ),
-                "l20_cand": torch.zeros(
-                    (batch_size, max(1, int(getattr(self.config, "candidate_topk_blocks", 2048)))),
-                    dtype=torch.int32,
-                    device=device,
-                ),
-                "l_topk": torch.zeros(
-                    (batch_size, int(getattr(self.config, "index_topk", 512))),
-                    dtype=torch.int32,
-                    device=device,
-                ),
-            }
-        )
+        # PP intermediate tensors carry only the tensors actually consumed by
+        # this stage (avoiding shipping ~8-11.5 KB/tok of unused zero mirrors
+        # over PCIe Gen2 x4 on PP0->PP1 and PP1->PP2).
+        need_kv, need_cand, need_topk = self._pp_hop_flags(self.start_layer)
+        d: dict[str, torch.Tensor] = {
+            "hidden_states": torch.zeros(
+                (batch_size, self.hc_mult, self.config.hidden_size),
+                dtype=dtype,
+                device=device,
+            ),
+            "pre_mix": torch.zeros(
+                (batch_size, self.hc_mult),
+                dtype=torch.float32,
+                device=device,
+            ),
+            "input_ids": torch.zeros(
+                (batch_size,),
+                dtype=torch.int32,
+                device=device,
+            ),
+        }
+        if need_kv:
+            d["l20_kv"] = torch.zeros(
+                (batch_size, int(getattr(self.config, "head_dim", 512))),
+                dtype=torch.bfloat16,
+                device=device,
+            )
+            d["l20_idxk"] = torch.zeros(
+                (batch_size, int(getattr(self.config, "index_head_dim", 128))),
+                dtype=torch.bfloat16,
+                device=device,
+            )
+        if need_cand:
+            d["l20_cand"] = torch.zeros(
+                (batch_size, max(1, int(getattr(self.config, "candidate_topk_blocks", 2048)))),
+                dtype=torch.int32,
+                device=device,
+            )
+        if need_topk:
+            d["l_topk"] = torch.zeros(
+                (batch_size, int(getattr(self.config, "index_topk", 512))),
+                dtype=torch.int32,
+                device=device,
+            )
+        return IntermediateTensors(d)
 
     def forward(
         self,
@@ -1060,7 +1082,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                     _sfc = self.vllm_config.compilation_config.static_forward_context
                     _lp = f"{self.prefix}.layers.{_src_l}.attn"
                     _lip = f"{_lp}.indexer.k_cache"
-                    if isinstance(_am, dict) and _lp in _am and _lp in _sfc:
+                    if isinstance(_am, dict) and _lp in _am and _lp in _sfc and "l20_kv" in intermediate_tensors.tensors:
                         _m_kv = _sfc[_lp].kv_cache
                         if _m_kv.numel() > 0:
                             _sl = _am[_lp].slot_mapping
@@ -1069,7 +1091,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                             _v = (_sl[:_T] >= 0).unsqueeze(-1)
                             _flat = _m_kv.reshape(-1, _m_kv.shape[-1])
                             _flat.index_copy_(0, _s, torch.where(_v, intermediate_tensors["l20_kv"][:_T], _flat.index_select(0, _s)))
-                    if isinstance(_am, dict) and _lip in _am and _lip in _sfc:
+                    if isinstance(_am, dict) and _lip in _am and _lip in _sfc and "l20_idxk" in intermediate_tensors.tensors:
                         _m_ik = _sfc[_lip].kv_cache
                         if _m_ik.numel() > 0:
                             _sl = _am[_lip].slot_mapping
@@ -1086,19 +1108,20 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 self.topk_indices_buffer[:_T].copy_(intermediate_tensors["l_topk"][:_T])
         if _pp_dbg: logger.info("[PP-TRACE] rank=%d mirror-recv done, entering _run_layers(%d..%d)", get_pp_group().rank_in_group, self.start_layer, self.decoder_replay_start)
         aux_hidden_by_layer: dict[int, torch.Tensor] = {}
-        hidden_states, residual, post_mix, res_mix, pre_mix = self._run_layers(
-            range(self.start_layer, self.decoder_replay_start),
-            hidden_states,
-            positions,
-            input_ids,
-            pre_mix,
-            post_mix,
-            res_mix,
-            residual,
-            aux_hidden_by_layer,
-            engram_hashes,
-            engram_mask,
-        )
+        if self.start_layer < self.decoder_replay_start:
+            hidden_states, residual, post_mix, res_mix, pre_mix = self._run_layers(
+                range(self.start_layer, self.decoder_replay_start),
+                hidden_states,
+                positions,
+                input_ids,
+                pre_mix,
+                post_mix,
+                res_mix,
+                residual,
+                aux_hidden_by_layer,
+                engram_hashes,
+                engram_mask,
+            )
         late_aux: list[torch.Tensor] = []
         if self.decoder_replay_layers is not None:
             hidden_states, pre_mix, *late_aux = self.decoder_replay_layers(
@@ -1157,7 +1180,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 if _s_cap:
                     _cur.wait_stream(_s)
         if not get_pp_group().is_last_rank:
-            hidden_states = self._post_collapse_steer(hidden_states)
+            hidden_states = self._post_collapse_hook(hidden_states)
             _N = hidden_states.shape[0]
             _dev = hidden_states.device
             _ids_out = (
@@ -1165,58 +1188,96 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 if input_ids is not None
                 else torch.zeros((_N,), dtype=torch.int32, device=_dev)
             )
-            _l20_kv_out = torch.zeros((_N, int(getattr(self.config, "head_dim", 512))), dtype=torch.bfloat16, device=_dev)
-            _l20_ik_out = torch.zeros((_N, int(getattr(self.config, "index_head_dim", 128))), dtype=torch.bfloat16, device=_dev)
-            _l20_c_out = torch.zeros((_N, max(1, int(getattr(self.config, "candidate_topk_blocks", 2048)))), dtype=torch.int32, device=_dev)
-            _local_srcs = [s for s in getattr(self.config, "kv_source_layer_ids", (2, 8, 14, 20)) if self.start_layer <= s < self.end_layer]
-            _send_l = max(_local_srcs) if _local_srcs else -1
-            if _send_l >= 0 and is_forward_context_available():
-                _fc = get_forward_context()
-                _am = _fc.attn_metadata
-                _sfc = self.vllm_config.compilation_config.static_forward_context
-                _lp = f"{self.prefix}.layers.{_send_l}.attn"
-                _lip = f"{_lp}.indexer.k_cache"
-                if isinstance(_am, dict) and _lp in _am and _lp in _sfc:
-                    _m_kv = _sfc[_lp].kv_cache
-                    if _m_kv.numel() > 0:
-                        _sl = _am[_lp].slot_mapping
-                        _T = min(_sl.shape[0], _N)
-                        _l20_kv_out[:_T] = _m_kv.reshape(-1, _m_kv.shape[-1]).index_select(0, _sl[:_T].clamp(min=0))
-                if isinstance(_am, dict) and _lip in _am and _lip in _sfc:
-                    _m_ik = _sfc[_lip].kv_cache
-                    if _m_ik.numel() > 0:
-                        _sl = _am[_lip].slot_mapping
-                        _T = min(_sl.shape[0], _N)
-                        _l20_ik_out[:_T] = _m_ik.reshape(-1, _m_ik.shape[-1]).index_select(0, _sl[:_T].clamp(min=0))
-                if _send_l == getattr(self.config, "candidate_source_layer_id", 20) and self.candidate_block_buffer is not None:
-                    _T = min(self.candidate_block_buffer.shape[0], _N)
-                    _l20_c_out[:_T] = self.candidate_block_buffer[:_T]
-            elif not get_pp_group().is_first_rank and intermediate_tensors is not None:
-                # Relay upstream KV/IndexK/candidate mirror across stages with no local kv_source_layer (e.g. PP3 in PP=5)
-                if "l20_kv" in intermediate_tensors.tensors:
-                    _T = min(_N, intermediate_tensors["l20_kv"].shape[0])
-                    _l20_kv_out[:_T] = intermediate_tensors["l20_kv"][:_T]
-                if "l20_idxk" in intermediate_tensors.tensors:
-                    _T = min(_N, intermediate_tensors["l20_idxk"].shape[0])
-                    _l20_ik_out[:_T] = intermediate_tensors["l20_idxk"][:_T]
-                if "l20_cand" in intermediate_tensors.tensors:
-                    _T = min(_N, intermediate_tensors["l20_cand"].shape[0])
-                    _l20_c_out[:_T] = intermediate_tensors["l20_cand"][:_T]
-            _l_topk_out = torch.zeros((_N, int(getattr(self.config, "index_topk", 512))), dtype=torch.int32, device=_dev)
-            if self.topk_indices_buffer is not None:
-                _T = min(self.topk_indices_buffer.shape[0], _N)
-                _l_topk_out[:_T] = self.topk_indices_buffer[:_T]
-            return IntermediateTensors(
-                {
-                    "hidden_states": hidden_states,
-                    "pre_mix": pre_mix,
-                    "input_ids": _ids_out,
-                    "l20_kv": _l20_kv_out,
-                    "l20_idxk": _l20_ik_out,
-                    "l20_cand": _l20_c_out,
-                    "l_topk": _l_topk_out,
-                }
-            )
+            _need_kv, _need_cand, _need_topk = self._pp_hop_flags(self.end_layer)
+            _out_dict: dict[str, torch.Tensor] = {
+                "hidden_states": hidden_states,
+                "pre_mix": pre_mix,
+                "input_ids": _ids_out,
+            }
+            if _need_kv or _need_cand:
+                _l20_kv_out = (
+                    torch.zeros((_N, int(getattr(self.config, "head_dim", 512))), dtype=torch.bfloat16, device=_dev)
+                    if _need_kv
+                    else None
+                )
+                _l20_ik_out = (
+                    torch.zeros((_N, int(getattr(self.config, "index_head_dim", 128))), dtype=torch.bfloat16, device=_dev)
+                    if _need_kv
+                    else None
+                )
+                _l20_c_out = (
+                    torch.zeros((_N, max(1, int(getattr(self.config, "candidate_topk_blocks", 2048)))), dtype=torch.int32, device=_dev)
+                    if _need_cand
+                    else None
+                )
+                _local_srcs = [
+                    s
+                    for s in getattr(self.config, "kv_source_layer_ids", (2, 8, 14, 20))
+                    if self.start_layer <= s < self.end_layer
+                ]
+                _send_l = max(_local_srcs) if _local_srcs else -1
+                if _send_l >= 0 and is_forward_context_available():
+                    _fc = get_forward_context()
+                    _am = _fc.attn_metadata
+                    _sfc = self.vllm_config.compilation_config.static_forward_context
+                    _lp = f"{self.prefix}.layers.{_send_l}.attn"
+                    _lip = f"{_lp}.indexer.k_cache"
+                    if _l20_kv_out is not None and isinstance(_am, dict) and _lp in _am and _lp in _sfc:
+                        _m_kv = _sfc[_lp].kv_cache
+                        if _m_kv.numel() > 0:
+                            _sl = _am[_lp].slot_mapping
+                            _T = min(_sl.shape[0], _N)
+                            _l20_kv_out[:_T] = _m_kv.reshape(-1, _m_kv.shape[-1]).index_select(0, _sl[:_T].clamp(min=0))
+                    if _l20_ik_out is not None and isinstance(_am, dict) and _lip in _am and _lip in _sfc:
+                        _m_ik = _sfc[_lip].kv_cache
+                        if _m_ik.numel() > 0:
+                            _sl = _am[_lip].slot_mapping
+                            _T = min(_sl.shape[0], _N)
+                            _l20_ik_out[:_T] = _m_ik.reshape(-1, _m_ik.shape[-1]).index_select(0, _sl[:_T].clamp(min=0))
+                    _rb = (
+                        self.decoder_replay_layers.replay_batch
+                        if self.decoder_replay_layers is not None
+                        and self.decoder_replay_layers.uses_replay_batch()
+                        else None
+                    )
+                    _idx_rows = _rb.rows.shape[0] if _rb is not None else _N
+                    if (
+                        _l20_c_out is not None
+                        and _send_l == getattr(self.config, "candidate_source_layer_id", 20)
+                        and self.candidate_block_buffer is not None
+                    ):
+                        _T = min(self.candidate_block_buffer.shape[0], _N, _idx_rows)
+                        _l20_c_out[:_T] = self.candidate_block_buffer[:_T]
+                elif not get_pp_group().is_first_rank and intermediate_tensors is not None:
+                    if _l20_kv_out is not None and "l20_kv" in intermediate_tensors.tensors:
+                        _T = min(_N, intermediate_tensors["l20_kv"].shape[0])
+                        _l20_kv_out[:_T] = intermediate_tensors["l20_kv"][:_T]
+                    if _l20_ik_out is not None and "l20_idxk" in intermediate_tensors.tensors:
+                        _T = min(_N, intermediate_tensors["l20_idxk"].shape[0])
+                        _l20_ik_out[:_T] = intermediate_tensors["l20_idxk"][:_T]
+                    if _l20_c_out is not None and "l20_cand" in intermediate_tensors.tensors:
+                        _T = min(_N, intermediate_tensors["l20_cand"].shape[0])
+                        _l20_c_out[:_T] = intermediate_tensors["l20_cand"][:_T]
+                if _l20_kv_out is not None:
+                    _out_dict["l20_kv"] = _l20_kv_out
+                if _l20_ik_out is not None:
+                    _out_dict["l20_idxk"] = _l20_ik_out
+                if _l20_c_out is not None:
+                    _out_dict["l20_cand"] = _l20_c_out
+            if _need_topk:
+                _rb_tk = (
+                    self.decoder_replay_layers.replay_batch
+                    if self.decoder_replay_layers is not None
+                    and self.decoder_replay_layers.uses_replay_batch()
+                    else None
+                )
+                _tk_rows = _rb_tk.rows.shape[0] if _rb_tk is not None else _N
+                _l_topk_out = torch.zeros((_N, int(getattr(self.config, "index_topk", 512))), dtype=torch.int32, device=_dev)
+                if self.topk_indices_buffer is not None:
+                    _T = min(self.topk_indices_buffer.shape[0], _N, _tk_rows)
+                    _l_topk_out[:_T] = self.topk_indices_buffer[:_T]
+                _out_dict["l_topk"] = _l_topk_out
+            return IntermediateTensors(_out_dict)
 
         # MTP needs full HC states; otherwise collapse and normalize locally
         # before gathering to reduce communication.
@@ -1230,7 +1291,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         # Collapse the hc copies with the pre-mix from the last layer's FFN
         # mixes — the mix the reference applies via
         # ``last_layer.hc_pre(h, pre_mix)`` (v4.1 has no learned hc_head).
-        hidden_states = self._post_collapse_steer(hidden_states)
+        hidden_states = self._post_collapse_hook(hidden_states)
         assert pre_mix is not None
         hidden_states = hc_collapse_triton(hidden_states, pre_mix)
         hidden_states = self.norm(hidden_states)
@@ -1300,7 +1361,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         assert res_mix is not None and pre_mix is not None
         return hidden_states, residual, post_mix, res_mix, pre_mix
 
-    def _post_collapse_steer(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def _post_collapse_hook(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return hidden_states
 
     def _collapse(
@@ -1369,18 +1430,40 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
 
     def _decoder_replay_supported(self, vllm_config: VllmConfig, cut: int) -> bool:
         """Whether this rank may replay from layer ``cut`` on; warns when not."""
+        import os as _os
+
         parallel_config = vllm_config.parallel_config
         spec_config = vllm_config.speculative_config
         draft_config = spec_config.draft_model_config if spec_config else None
         draft_hf_config = getattr(draft_config, "hf_config", None)
-        draft_window = getattr(draft_hf_config, "sliding_window", None)
-        draft_layer_types = getattr(draft_hf_config, "layer_types", None) or ()
+        draft_text_config = (
+            getattr(draft_config, "hf_text_config", None)
+            or getattr(draft_hf_config, "text_config", None)
+            or draft_hf_config
+        )
+        draft_window = (
+            getattr(draft_hf_config, "sliding_window", None)
+            or getattr(draft_text_config, "sliding_window", None)
+        )
+        draft_layer_types = (
+            getattr(draft_hf_config, "layer_types", None)
+            or getattr(draft_text_config, "layer_types", None)
+            or ()
+        )
         window = self.config.sliding_window
-        if self.start_layer >= cut or self.end_layer < self.config.num_hidden_layers:
+        pp_replay_on = _os.getenv("VLLM_PP_DECODER_REPLAY", "1").strip().lower() not in (
+            "0",
+            "false",
+            "no",
+        )
+        if not pp_replay_on and (
+            self.start_layer >= cut or self.end_layer < self.config.num_hidden_layers
+        ):
             reason = (
-                "the pipeline stage holding the last KV source layer must also "
-                "hold every layer after it"
+                "VLLM_PP_DECODER_REPLAY=0 disabled cross-stage PP SWA bounded replay"
             )
+        elif self.end_layer <= cut:
+            reason = "stage precedes the last KV source layer"
         elif (
             self.use_sequence_parallel
             or parallel_config.prefill_context_parallel_size > 1

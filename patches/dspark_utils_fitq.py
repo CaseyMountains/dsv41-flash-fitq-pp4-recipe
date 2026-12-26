@@ -219,9 +219,10 @@ def load_dspark_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
             del draft_model.lm_head
         draft_model.lm_head = target_lm_head
 
-    try:
-        import torch as _torch_end
-        _torch_end._C._accelerator_setAllocatorSettings("expandable_segments:False")
-    except Exception:
-        pass
+    if vllm_config.parallel_config.tensor_parallel_size > 1:
+        try:
+            import torch as _torch_end
+            _torch_end._C._accelerator_setAllocatorSettings("expandable_segments:False")
+        except Exception:
+            pass
     return draft_model

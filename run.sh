@@ -39,9 +39,12 @@ exec docker run -d --name "$CONTAINER_NAME" \
   -v "${ENGRAM_DIR}:/models/dsv41-engram:ro" \
   -v "${HERE}/patches/dsv41_attention_pp4.py:/opt/vllm-src/vllm/models/deepseek_v41/attention.py:ro" \
   -v "${HERE}/patches/dsv41_model_pp4.py:/opt/vllm-src/vllm/models/deepseek_v41/nvidia/model.py:ro" \
+  -v "${HERE}/patches/dsv41_model_state_pp4.py:/opt/vllm-src/vllm/v1/worker/gpu/model_state.py:ro" \
+  -v "${HERE}/patches/sm80_model_pp4.py:/opt/vllm-src/vllm/models/deepseek_v41/nvidia/sm80_model.py:ro" \
   -v "${HERE}/patches/dspark_utils_fitq.py:/opt/vllm-src/vllm/v1/worker/gpu/spec_decode/dspark/utils.py:ro" \
   -v "${HERE}/patches/fitq_quant_packed.py:/opt/vllm-src/vllm/sm80/kernels/fitq/quant.py:ro" \
   -v "${HERE}/patches/pp_hop_fast.py:/opt/vllm-src/vllm/sm80/worker/pp_hop.py:ro" \
+  -v "${HERE}/patches/sm80_attn_core_pp.py:/opt/vllm-src/vllm/models/deepseek_v41/nvidia/ops/sm80_attn_core.py:ro" \
   -v "${HERE}/patches/sm80_attn_fused_pp.py:/opt/vllm-src/vllm/models/deepseek_v41/nvidia/ops/sm80_attn_fused.py:ro" \
   -v "${HERE}/patches/sm80_attn_pipeline_pp.py:/opt/vllm-src/vllm/models/deepseek_v41/nvidia/ops/sm80_attn_pipeline.py:ro" \
   "${EXTRA_MOUNTS[@]}" \
@@ -53,7 +56,8 @@ exec docker run -d --name "$CONTAINER_NAME" \
   -e VLLM_FITQ_HYBRID_BF16="${VLLM_FITQ_HYBRID_BF16:-1}" \
   -e VLLM_CUDAGRAPH_ESTIMATE_SPLIT=1 \
   -e VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0 \
-  -e VLLM_PP_LAYER_PARTITION="${VLLM_PP_LAYER_PARTITION:-9,11,11,9}" \
+  -e VLLM_PP_LAYER_PARTITION="${VLLM_PP_LAYER_PARTITION:-10,10,11,9}" \
+  -e VLLM_PP_DECODER_REPLAY="${VLLM_PP_DECODER_REPLAY:-1}" \
   -e VLLM_PP_PACKED_HOP="${VLLM_PP_PACKED_HOP:-1}" \
   -e VLLM_PP_HOP_NO_METADATA="${VLLM_PP_HOP_NO_METADATA:-1}" \
   -e VLLM_PP_SPLIT_DRAFT_EVENT="${VLLM_PP_SPLIT_DRAFT_EVENT:-1}" \
