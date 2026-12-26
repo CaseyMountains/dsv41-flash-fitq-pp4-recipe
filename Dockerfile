@@ -14,7 +14,7 @@ RUN cp /opt/dsv41-patches/dspark_utils_fitq.py /opt/vllm-src/vllm/v1/worker/gpu/
     cp /opt/dsv41-patches/dspark_depth_policy_1214_k5.json /opt/vllm-src/vllm/models/deepseek_v41/nvidia/dspark_depth_policy_1214_k5.json && \
     cp /opt/dsv41-patches/dsv4_vision_offload.py /opt/vllm-src/vllm/models/deepseek_v4/common/vision.py && \
     cp /opt/dsv41-patches/dsv41_vl_model_offload.py /opt/vllm-src/vllm/models/deepseek_v41/nvidia/vl_model.py && \
-    cp /opt/dsv41-patches/dsv41_model_state_pp4.py /opt/vllm-src/vllm/v1/worker/gpu/model_state.py && \
+    cp /opt/dsv41-patches/dsv41_model_state_pp4.py /opt/vllm-src/vllm/models/deepseek_v41/nvidia/model_state.py && \
     cp /opt/dsv41-patches/sm80_model_pp4.py /opt/vllm-src/vllm/models/deepseek_v41/nvidia/sm80_model.py && \
     cp /opt/dsv41-patches/sm80_attn_core_pp.py /opt/vllm-src/vllm/models/deepseek_v41/nvidia/ops/sm80_attn_core.py && \
     cp /opt/dsv41-patches/sm80_attn_pipeline_pp.py /opt/vllm-src/vllm/models/deepseek_v41/nvidia/ops/sm80_attn_pipeline.py

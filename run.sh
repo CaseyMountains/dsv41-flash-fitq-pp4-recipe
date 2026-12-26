@@ -39,7 +39,7 @@ exec docker run -d --name "$CONTAINER_NAME" \
   -v "${ENGRAM_DIR}:/models/dsv41-engram:ro" \
   -v "${HERE}/patches/dsv41_attention_pp4.py:/opt/vllm-src/vllm/models/deepseek_v41/attention.py:ro" \
   -v "${HERE}/patches/dsv41_model_pp4.py:/opt/vllm-src/vllm/models/deepseek_v41/nvidia/model.py:ro" \
-  -v "${HERE}/patches/dsv41_model_state_pp4.py:/opt/vllm-src/vllm/v1/worker/gpu/model_state.py:ro" \
+  -v "${HERE}/patches/dsv41_model_state_pp4.py:/opt/vllm-src/vllm/models/deepseek_v41/nvidia/model_state.py:ro" \
   -v "${HERE}/patches/sm80_model_pp4.py:/opt/vllm-src/vllm/models/deepseek_v41/nvidia/sm80_model.py:ro" \
   -v "${HERE}/patches/dspark_utils_fitq.py:/opt/vllm-src/vllm/v1/worker/gpu/spec_decode/dspark/utils.py:ro" \
   -v "${HERE}/patches/fitq_quant_packed.py:/opt/vllm-src/vllm/sm80/kernels/fitq/quant.py:ro" \
