@@ -33,6 +33,8 @@ HYBRID_BF16="${HYBRID_BF16:-1}"
 ENGRAM_ROW_CACHE_GIB="${ENGRAM_ROW_CACHE_GIB:-32}"
 ENGRAM_DIRECT_READ="${ENGRAM_DIRECT_READ:-0}"
 ENGRAM_PRELOAD="${ENGRAM_PRELOAD:-0}"
+ENGRAM_EARLY_GATHER="${ENGRAM_EARLY_GATHER:-1}"
+DSPARK_REDUCED_VOCAB="${DSPARK_REDUCED_VOCAB:-1}"
 # Keep DSPARK_DEPTH_HINT empty for full K=5 under PP=4 (also saves ~270 MiB of K=1..4 graphs on PP3).
 # Set e.g. DSPARK_DEPTH_HINT="full=5,5,5,4;base=4,4,3,3" to re-enable adaptive K truncation.
 DSPARK_DEPTH_HINT="${DSPARK_DEPTH_HINT:-}"
@@ -83,6 +85,7 @@ exec docker run -d --name "$CONTAINER_NAME" \
   -v "${PATCH_DIR}/sm80_attn_core_pp.py:/opt/vllm-src/vllm/models/deepseek_v41/nvidia/ops/sm80_attn_core.py:ro" \
   -v "${PATCH_DIR}/sm80_attn_fused_pp.py:/opt/vllm-src/vllm/models/deepseek_v41/nvidia/ops/sm80_attn_fused.py:ro" \
   -v "${PATCH_DIR}/sm80_attn_pipeline_pp.py:/opt/vllm-src/vllm/models/deepseek_v41/nvidia/ops/sm80_attn_pipeline.py:ro" \
+  -v "${PATCH_DIR}/sm80_engram_prefetch_pp4.py:/opt/vllm-src/vllm/models/deepseek_v41/nvidia/sm80_engram_prefetch.py:ro" \
   "${EXTRA_DOCKER_ARGS[@]}" \
   -e CUDA_DEVICE_ORDER=PCI_BUS_ID \
   -e PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True" \
@@ -100,6 +103,8 @@ exec docker run -d --name "$CONTAINER_NAME" \
   -e VLLM_PP_HOP_QUANT="${VLLM_PP_HOP_QUANT:-int8}" \
   -e VLLM_PP_HOP_TELEMETRY="${VLLM_PP_HOP_TELEMETRY:-0}" \
   -e VLLM_DEEPSEEK_V41_ATTN_PIPELINE=1 \
+  -e VLLM_DEEPSEEK_V41_ENGRAM_EARLY_GATHER="${ENGRAM_EARLY_GATHER}" \
+  -e VLLM_DSPARK_REDUCED_VOCAB="${DSPARK_REDUCED_VOCAB}" \
   -e VLLM_DEEPSEEK_V41_DRAFT_PROLOGUE_FUSED=1 \
   -e VLLM_DEEPSEEK_V41_FUSED_ATTN_DECODE=1 \
   -e VLLM_DEEPSEEK_V41_FUSED_MHC=1 \

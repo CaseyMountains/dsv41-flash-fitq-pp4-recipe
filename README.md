@@ -1,7 +1,7 @@
 # DeepSeek-V4.1-Flash-1214 — FITQ 1.0 `PP=4` & `TP=4` Recipes + 8-Row `kT3` Kernel (4× 64 GiB CMP 170HX)
 
 <p align="center">
-  <img src="assets/dsv41_1214_fitq_pp4_card.png" alt="DeepSeek-V4.1-Flash-1214 FITQ 1.0 PP=4 & TP=4 Benchmark & Architecture Card" width="100%"/>
+  <img src="assets/dsv41_1214_fitq_pp4_v2_card.png" alt="DeepSeek-V4.1-Flash-1214 FITQ 1.0 PP=4 & TP=4 Benchmark & Architecture Card" width="100%"/>
 </p>
 
 A production serving recipe, runtime patch set, turnkey `Dockerfile`, and custom 8-row `kT3` MoE CUDA kernel for running **[AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw](https://huggingface.co/AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw)** (base: **[deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)**) on **4× 64 GiB NVIDIA CMP 170HX** GPUs — supporting **both** stock **PCIe Gen2 ×4 (`PP=4`, `run-pp4-1214.sh`)** and **`TP=4 + EP` (`run-tp4-1214.sh`)**, with 262K BF16 KV cache, tool calling, reasoning, and DSpark speculative decoding.
@@ -14,9 +14,10 @@ A production serving recipe, runtime patch set, turnkey `Dockerfile`, and custom
 
 On top of upstream `Morrowmake/vllm-cmp170hx:fitq` and `adrienbrault/deepseek-v4.1-flash-4x-cmp170hx`, this repo adds the following performance and stability upgrades:
 
-1. **Custom 8-Row `kT3` MoE Decode + Prefill/Combine CUDA Kernels (`patches/0001-fitq-moe-smallm-n128-t3-kernel.patch`)** — adds a register-resident fused small-`M` decode kernel for 3.0bpw (`kT3`) MoE experts (`2.21×–3.07×` faster at `M=1..16`, bit-exact `max_diff = 0.000000`), plus vectorized `uint2` coalesced loads + warp-shuffle transpose in `moe_swiglu_had_quant_kernel`, raised CTA grid cap (`512 → 4096`), lower `block_rows=32` prefill threshold (`6×local_E`), and a `6×` faster `moe_combine_vec8_kernel`.
+1. **Custom 8-Row + 16-Row `kT3` MoE Decode & Prefill/Combine CUDA Kernels (`patches/0001-fitq-moe-smallm-n128-t3-kernel.patch`)** — adds register-resident `cp.async.16` fused small-`M` (`moe_smallm_n128_t3_kernel`, `M <= 48`, `2.21×–3.07×` faster) and 16-row medium-`M` (`moe_medm_n128_t3_kernel`, `M = 49..288`, `+10–17%` faster, `REG:128 STACK:0`, bit-exact `max_diff = 0.000000`) kernels for 3.0bpw (`kT3`) MoE experts, hoists `Tile256LanePlan` out of the prefill K-loop, vectorizes `moe_swiglu_had_quant_kernel`, raises the CTA grid cap (`512 → 4096`), and adds a `6×` faster `moe_combine_vec8_kernel`.
 2. **Direct Sparse Candidate Scoring (`L24, L28, L32, L36`) (`patches/sm80_attn_core_pp.py`, `patches/sm80_attn_pipeline_pp.py`)** — replaces full-context dense indexer scoring on upper sparse layers with 256-tile parallel candidate scoring (`_index_candidate_scores_tile_kernel`) + a single-CTA in-register 16K 4-byte radix top-512 + global block remap kernel (`_select_remap_cand_reg_kernel`, `num_warps=16`): **`5.45×` faster `196K` decode upper-indexers** (`0.531 → 0.098 ms`) and **`15.04×` faster `196K` prefill upper-indexers** (`10.683 → 0.710 ms`), verified with `0` mismatches (`0–262,143` context + CUDA graphs).
-3. **Cross-Stage `PP2 → PP3` Decoder SWA Bounded Replay (`L20–39`) + Slim PP Hops (`patches/dsv41_model_pp4.py`, `patches/dsv41_model_state_pp4.py`, `patches/sm80_model_pp4.py`)** — unlocks `DecoderReplayLayers` across pipeline stages `PP2` (`L20–30`, `owns_cut=True`) and `PP3` (`L31–39`, `owns_cut=False`) via `VLLM_PP_DECODER_REPLAY=1` + `10,10,11,9` partitioning (skipping non-trailing tokens across all 20 upper SWA layers during eager prefill), fixes upstream `model_state.py` KV-group resizing when post-PP groups bind, and trims unused mirror tensors from `PP0→PP1` (`-25.3%`) and `PP1→PP2` (`-35.6%`, `-30.3 MB` zeros per `1536`-tok chunk).
+3. **Cross-Stage `PP2 → PP3` Decoder SWA Bounded Replay (`L20–39`) + Lossless `int16` Candidate Hops (`patches/dsv41_model_pp4.py`, `patches/dsv41_model_state_pp4.py`, `patches/sm80_model_pp4.py`)** — unlocks `DecoderReplayLayers` across pipeline stages `PP2` (`L20–30`, `owns_cut=True`) and `PP3` (`L31–39`, `owns_cut=False`) via `VLLM_PP_DECODER_REPLAY=1` + `10,10,11,9` partitioning (skipping non-trailing tokens across all 20 upper SWA layers during eager prefill), packs `l20_cand` as lossless `int16` (`-6.29 MB` per `1536`-tok chunk) while keeping `l8_kv`/`l20_kv` RoPE mirrors bit-exact BF16, fixes upstream `model_state.py` KV-group resizing, and trims unused mirror tensors from `PP0→PP1` (`-25.3%`) and `PP1→PP2` (`-35.6%`).
+4. **Decode/Prefill-Split `EarlyEngram` Side-Stream Scheduling (`patches/sm80_engram_prefetch_pp4.py`, `VLLM_DEEPSEEK_V41_ENGRAM_EARLY_GATHER=1`)** — captures `embed_tokens.lookup` + `wkv` inside monolithic break-free decode CUDA graphs (`n_tok <= 64`, saving `~1.0–1.5 GiB/GPU` VRAM and overlapping decode `wkv`), while keeping eager prefill chunks (`n_tok > 64`) on lookup-only side-stream DMA + inline `wkv` so `L0` and `L10–L13` retain 100% of SMs and GA100's `40 MiB` L2 cache.
 4. **Zero-Allreduce `PP=4` Pipeline-Parallel vLLM Stack (`patches/dsv41_attention_pp4.py`, `patches/sm80_attn_fused_pp.py`, `patches/pp_hop_fast.py`)** — replaces `TP=4`'s 80+ per-token PCIe Gen2 ×4 all-reduces with balanced `10,10,11,9` stages, Layer-8/20 KV+IndexK mirror routing, unlocked 64/32-head fused `sm_80` decode attention under `TP=1`, persistent 2-slot send/recv ring buffers, and **fused Triton `g=128` dynamic INT8 activation hop compression** (`~1.97×` fewer PCIe bytes, `~3 µs`).
 5. **Hybrid BF16 Dense Attention Trunk (`patches/fitq_quant_packed.py`, `VLLM_FITQ_HYBRID_BF16=1`)** — promotes the small `~4.7B` always-read dense attention trunk to native cuBLASLt BF16 at load time for faster prefill & decode with zero quality loss.
 6. **Vision Encoder VRAM Offload (`patches/dsv4_vision_offload.py`, `patches/dsv41_vl_model_offload.py`)** — offloads the ViT vision encoder from GPU VRAM when unused to preserve 256K BF16 KV cache headroom on 64 GiB cards.
@@ -119,13 +120,13 @@ Built on top of **[AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw](https://hu
 
 | Metric (`DeepSeek-V4.1-Flash-1214`) | `TP=4 + EP` (`run-tp4-1214.sh`) | **`PP=4` (`run-pp4-1214.sh`)** | Notes |
 | --- | ---: | ---: | --- |
-| **41.7K Uncached Code Prefill** | — *(~1.3K est.)* | **`4,257.5 tok/s`** (`9.79 s` TTFT) | Direct candidate scoring + `PP2→PP3` SWA replay + `moe_fused.cu` |
-| **86.2K Uncached Code Prefill** | — | **`3,697.0 tok/s`** (`23.33 s` TTFT) | Scales cleanly into 100K+ context |
-| **142.1K Uncached Code Prefill** | — | **`3,947.2 tok/s`** (`35.99 s` TTFT) | `15.04×` faster upper-indexers + 20-layer SWA replay |
-| **86K / 142K Long-Context Decode** | — | **`97.1` / `104.3–108.0 tok/s`** | `5.45×` faster upper-indexers (`0.098 ms` at 196K) |
-| **4-req Concurrent Decode (`T=0.7`)** | `155.1 tok/s` (`45.4/req`) | **`244.9–256.9 tok/s`** | **+58–66% agg** vs. `TP=4` on Gen2 ×4 |
-| **1-req Short Decode (`T=0.0` / `T=0.7`)** | `103.7 tok/s` | **`108–128+ tok/s`** | Full `K=5` probabilistic DSpark (`+0.13–0.32 tok/step`) |
-| **KV Cache Capacity (`BF16`)** | `714,229` tok (`2.72× 256K`) | **`807,156` tok** (`3.08× 256K`) | `GPU_UTIL=0.96`, `1536` chunk (`1.02M` at `0.97`/`1024`) |
+| **41.7K Uncached Code Prefill** | — *(~1.3K est.)* | **`4,364.8 tok/s`** (`9.55 s` TTFT) | Direct candidate scoring + `PP2→PP3` SWA replay + `int16` hops + split `EarlyEngram` |
+| **86.2K Uncached Code Prefill** | — | **`4,174.2 tok/s`** (`20.66 s` TTFT) | `+12.9%` over prior v1 (`3,697 tok/s`) |
+| **142.0K Uncached Code Prefill** | — | **`4,118.7 tok/s`** (`34.48 s` TTFT) | Sustained **4.1K+ tok/s** past 142K context (`15.04×` faster upper-indexers) |
+| **86K / 142K Long-Context Decode** | — | **`97.4` / `135.7 tok/s`** | `86K T=0.7: 93.5 tok/s`; `142K T=0.0: 135.7 tok/s` (`4.80 tok/step`, `0.96s` cached TTFT) |
+| **4-req / 8-req Concurrent (`T=0.7`)** | `155.1 tok/s` (`4-req`) | **`248.0–271.7`** / **`up to 349.0 tok/s`** | **+60–75% agg** vs. `TP=4` on Gen2 ×4 (`16-row kT3` MoE kernel) |
+| **1-req Short Decode (`T=0.0` / `T=0.7`)** | `103.7 tok/s` | **`131.7`** / **`95–120.8 tok/s`** | `32.3 ms/step`, full `K=5` probabilistic DSpark + optional L2-resident reduced-vocab head |
+| **KV Cache Capacity (`BF16`)** | `714,229` tok (`2.72× 256K`) | **`778K–807K` tok** (`~3.0× 256K`) | `GPU_UTIL=0.96`, `1536` chunk, `~1.0–1.5 GiB/GPU` less VRAM via monolithic decode graphs |
 | **Cold Boot Time** | `436 s` | **`~340 s`** | **~95 s faster** |
 
 ```bash

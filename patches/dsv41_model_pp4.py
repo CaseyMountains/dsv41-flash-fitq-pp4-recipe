@@ -958,7 +958,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         if need_cand:
             d["l20_cand"] = torch.zeros(
                 (batch_size, max(1, int(getattr(self.config, "candidate_topk_blocks", 2048)))),
-                dtype=torch.int32,
+                dtype=torch.int16,
                 device=device,
             )
         if need_topk:
@@ -1102,7 +1102,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                             _flat.index_copy_(0, _s, torch.where(_v, intermediate_tensors["l20_idxk"][:_T], _flat.index_select(0, _s)))
                     if _src_l == getattr(self.config, "candidate_source_layer_id", 20) and self.candidate_block_buffer is not None and "l20_cand" in intermediate_tensors.tensors:
                         _T = min(self.candidate_block_buffer.shape[0], intermediate_tensors["l20_cand"].shape[0])
-                        self.candidate_block_buffer[:_T].copy_(intermediate_tensors["l20_cand"][:_T])
+                        self.candidate_block_buffer[:_T].copy_(intermediate_tensors["l20_cand"][:_T].to(torch.int32))
             if self.topk_indices_buffer is not None and "l_topk" in intermediate_tensors.tensors:
                 _T = min(self.topk_indices_buffer.shape[0], intermediate_tensors["l_topk"].shape[0])
                 self.topk_indices_buffer[:_T].copy_(intermediate_tensors["l_topk"][:_T])
@@ -1206,7 +1206,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                     else None
                 )
                 _l20_c_out = (
-                    torch.zeros((_N, max(1, int(getattr(self.config, "candidate_topk_blocks", 2048)))), dtype=torch.int32, device=_dev)
+                    torch.zeros((_N, max(1, int(getattr(self.config, "candidate_topk_blocks", 2048)))), dtype=torch.int16, device=_dev)
                     if _need_cand
                     else None
                 )
@@ -1247,7 +1247,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                         and self.candidate_block_buffer is not None
                     ):
                         _T = min(self.candidate_block_buffer.shape[0], _N, _idx_rows)
-                        _l20_c_out[:_T] = self.candidate_block_buffer[:_T]
+                        _l20_c_out[:_T] = self.candidate_block_buffer[:_T].to(torch.int16)
                 elif not get_pp_group().is_first_rank and intermediate_tensors is not None:
                     if _l20_kv_out is not None and "l20_kv" in intermediate_tensors.tensors:
                         _T = min(_N, intermediate_tensors["l20_kv"].shape[0])
